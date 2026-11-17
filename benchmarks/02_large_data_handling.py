@@ -1,108 +1,136 @@
-import time
+import hashlib
+import importlib
 import json
 import os
-from flame.star import StarModel, StarAnalyzer, StarAggregator
-
-# Round 0 (size 0) is a warm-up with no throughput sample. Every other size is
-# repeated REPEATS_PER_SIZE times in a row so each point in the size/throughput
-# fit is an average over multiple samples instead of a single noisy reading.
-BASE_SIZES_BYTES = [
-    0,
-    1_024,
-    10_000,
-    100_000,
-    500_000,
-    1_000_000,
-    5_000_000,
-    10_000_000,
-    50_000_000,
-    100_000_000,
-]
-REPEATS_PER_SIZE = 3
-SIZES_BYTES = [BASE_SIZES_BYTES[0]] + [
-    size for size in BASE_SIZES_BYTES[1:] for _ in range(REPEATS_PER_SIZE)
-]
-TOTAL_ROUNDS = len(SIZES_BYTES)
+import random
+import statistics
+import time
 
 
-class LargeDataAnalyzer(StarAnalyzer):
-    def analysis_method(self, data, aggregator_results):
-        if not hasattr(self, "current_round"):
-            self.current_round = 0
-
-        payload_bytes = SIZES_BYTES[self.current_round]
-        payload = os.urandom(payload_bytes // 2).hex()
-
-        self.current_round += 1
-
-        return {
-            "success": True,
-            "node_id": self.flame.get_id(),
-            "payload": payload,
-            "payload_bytes": payload_bytes,
-        }
+CHUNK_LIMIT_BYTES = 50_000_000
+SMALL_SIZES_BYTES = (
+    1_024, 4_096, 10_000, 32_768, 100_000, 250_000, 500_000, 1_000_000,
+    2_500_000, 5_000_000, 10_000_000, 25_000_000, 50_000_000, 75_000_000, 100_000_000,
+)
+LARGE_SIZES_BYTES = (250_000_000, 500_000_000, 1_000_000_000, 2_500_000_000, 5_000_000_000)
+SMALL_REPEATS = 5
+LARGE_REPEATS = 3
+SIZE_ORDER_SEED = 0
+CONTROL_CATEGORY = "benchmark_transfer_next"
+CHUNK_CATEGORY = "benchmark_transfer_chunk"
 
 
-class LargeDataAggregator(StarAggregator):
-    def aggregation_method(self, analysis_results):
-        if not hasattr(self, "current_round"):
-            self.current_round = 0
-            self.last_mark = time.perf_counter()
-            self.round_interval_seconds = []
-            self.effective_application_throughput_mbps_samples = []
-            self.per_node_throughput_mbps_samples = {}
+def _round_sizes(preflight):
+    if preflight:
+        return [0, CHUNK_LIMIT_BYTES + 1_000_000]
+    rng = random.Random(SIZE_ORDER_SEED)
+    rounds = [0]
+    for index in range(SMALL_REPEATS):
+        sizes = list(SMALL_SIZES_BYTES)
+        if index < LARGE_REPEATS:
+            sizes.extend(LARGE_SIZES_BYTES)
+        rng.shuffle(sizes)
+        rounds.extend(sizes)
+    return rounds
 
-        now = time.perf_counter()
-        node_payload_sizes = {res["node_id"]: int(res["payload_bytes"]) for res in analysis_results}
-        assert len(node_payload_sizes) > 0, "No large-data results received from nodes."
-        total_size_bytes = sum(node_payload_sizes.values())
 
-        if self.current_round > 0:
-            round_interval_seconds = now - self.last_mark
-            assert round_interval_seconds > 0.0, "Round interval must be positive."
-            self.round_interval_seconds.append(round_interval_seconds)
+def _chunk_sizes(size):
+    if size == 0:
+        yield 0
+    for offset in range(0, size, CHUNK_LIMIT_BYTES):
+        yield min(CHUNK_LIMIT_BYTES, size - offset)
 
-            round_throughput_mbps = (total_size_bytes * 8) / (round_interval_seconds * 1_000_000)
-            self.effective_application_throughput_mbps_samples.append(round_throughput_mbps)
 
-            for node_id, size in node_payload_sizes.items():
-                node_throughput = (size * 8) / (round_interval_seconds * 1_000_000)
-                self.per_node_throughput_mbps_samples.setdefault(node_id, []).append(
-                    node_throughput
+def run_federated_workload(flame, timeout=None, *, preflight=False):
+    sizes = _round_sizes(preflight)
+    if flame.get_role() == "default":
+        aggregator = flame.get_aggregator_id()
+        for round_index, size in enumerate(sizes):
+            for chunk_index, chunk_size in enumerate(_chunk_sizes(size)):
+                messages = flame.await_messages([aggregator], CONTROL_CATEGORY, timeout=timeout)
+                assert messages[aggregator], "Missing transfer command from aggregator."
+                [message] = messages[aggregator]
+                assert (message.body["round"], message.body["chunk"]) == (round_index, chunk_index)
+                data = os.urandom(chunk_size)
+                _, failed = flame.send_intermediate_data(
+                    [aggregator],
+                    {"round": round_index, "chunk": chunk_index, "data": data,
+                     "sha256": hashlib.sha256(data).hexdigest()},
+                    message_category=CHUNK_CATEGORY, timeout=timeout,
                 )
+                assert not failed, f"Aggregator did not acknowledge transfer chunk {chunk_index}."
+                del data
+        return
 
-        self.current_round += 1
-        self.last_mark = now
+    assert flame.get_role() == "aggregator"
+    ids = flame.get_participant_ids()
+    assert ids, "Data transfer requires at least one analyzer."
+    intervals = []
+    for round_index, size in enumerate(sizes):
+        if not preflight:
+            flame.flame_log(f"Transfer round {round_index}/{len(sizes) - 1}: {size} bytes per analyzer")
+        started = time.perf_counter()
+        for chunk_index, chunk_size in enumerate(_chunk_sizes(size)):
+            _, failed = flame.send_message(
+                ids, CONTROL_CATEGORY, {"round": round_index, "chunk": chunk_index}, timeout=timeout)
+            assert not failed, f"Could not request transfer chunk from {failed}."
+            results = flame.await_intermediate_data(ids, message_category=CHUNK_CATEGORY, timeout=timeout)
+            assert set(results) == set(ids)
+            for node_id in ids:
+                received = results[node_id]
+                assert isinstance(received, dict), f"Missing transfer chunk from {node_id}."
+                assert (received["round"], received["chunk"]) == (round_index, chunk_index)
+                data = received["data"]
+                assert isinstance(data, bytes) and len(data) == chunk_size, f"Wrong chunk size from {node_id}."
+                assert hashlib.sha256(data).hexdigest() == received["sha256"], f"Corrupt chunk from {node_id}."
+            del data, received, results
+        elapsed = time.perf_counter() - started
+        assert elapsed > 0
+        if round_index:
+            intervals.append(elapsed)
 
-        return json.dumps(
-            {
-                "overall_success": True,
-                "round": self.current_round,
-                "total_rounds": TOTAL_ROUNDS,
-                "sizes_bytes": SIZES_BYTES,
-                "node_payload_sizes": node_payload_sizes,
-                "total_size_bytes": total_size_bytes,
-                "round_interval_seconds": self.round_interval_seconds,
-                "effective_application_throughput_mbps_samples": self.effective_application_throughput_mbps_samples,
-                "per_node_throughput_mbps_samples": self.per_node_throughput_mbps_samples,
-                "timestamp": time.time(),
+    per_node_rates = [size * 8 / (elapsed * 1_000_000)
+                      for size, elapsed in zip(sizes[1:], intervals, strict=True)]
+    total_rates = [rate * len(ids) for rate in per_node_rates]
+    by_size = {}
+    for size, elapsed, rate in zip(sizes[1:], intervals, total_rates, strict=True):
+        samples = by_size.setdefault(size, [])
+        samples.append((elapsed, rate))
+    return {
+        "overall_success": True,
+        "round": len(sizes), "total_rounds": len(sizes), "sizes_bytes": sizes,
+        "chunk_limit_bytes": CHUNK_LIMIT_BYTES, "size_order_seed": SIZE_ORDER_SEED,
+        "node_payload_sizes": dict.fromkeys(ids, sizes[-1]), "total_size_bytes": len(ids) * sizes[-1],
+        "total_measured_payload_bytes_per_analyzer": sum(sizes),
+        "round_interval_seconds": intervals,
+        "effective_application_throughput_mbps_samples": total_rates,
+        "per_node_throughput_mbps_samples": dict.fromkeys(ids, per_node_rates),
+        "per_size": {
+            str(size): {
+                "count": len(samples),
+                "chunks_per_analyzer": (size + CHUNK_LIMIT_BYTES - 1) // CHUNK_LIMIT_BYTES,
+                "median_round_seconds": statistics.median(sample[0] for sample in samples),
+                "median_throughput_mbps": statistics.median(sample[1] for sample in samples),
             }
-        )
-
-    def has_converged(self, result, last_result, num_iterations=None):
-        if not hasattr(self, "current_round"):
-            return False
-        return self.current_round >= TOTAL_ROUNDS
+            for size, samples in sorted(by_size.items())
+        },
+        "timestamp": time.time(),
+    }
 
 
 def main():
-    StarModel(
-        analyzer=LargeDataAnalyzer,
-        aggregator=LargeDataAggregator,
-        data_type="none",
-        output_type="str",
-        simple_analysis=False,
-    )
+    flame = importlib.import_module("flamesdk").FlameCoreSDK(status_sync=("stopped", "failed"))
+    partners = (flame.get_participant_ids() if flame.get_role() == "aggregator"
+                else [flame.get_aggregator_id()])
+    ready = flame.ready_check(partners, timeout=120)
+    assert set(ready) == set(partners) and all(ready.values()), f"Unreachable participants: {ready}"
+    run_federated_workload(flame, timeout=120, preflight=True)
+    metrics = run_federated_workload(flame)
+    if flame.get_role() == "aggregator":
+        flame.submit_final_result(json.dumps(metrics), output_type="str")
+        flame.analysis_finished()
+    while True:
+        time.sleep(1)
 
 
 if __name__ == "__main__":

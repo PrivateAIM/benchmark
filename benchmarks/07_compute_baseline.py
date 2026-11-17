@@ -28,30 +28,35 @@ def run_workload() -> dict:
     }
 
 
-def main() -> None:
-    flame = importlib.import_module("flamesdk").FlameCoreSDK()
-    flame.ready_check()
+def run_federated_workload(flame, timeout: float | None = None) -> dict | None:
     if flame.get_role() == "default":
         result = run_workload()
-        flame.send_intermediate_data([flame.get_aggregator_id()], result)
-        flame.await_intermediate_data([flame.get_aggregator_id()])
-        flame.analysis_finished()
+        flame.send_intermediate_data([flame.get_aggregator_id()], result, timeout=timeout)
     elif flame.get_role() == "aggregator":
         ids = flame.get_participant_ids()
-        results = flame.await_intermediate_data(ids)
+        results = flame.await_intermediate_data(ids, timeout=timeout)
         assert set(results) == set(ids), "Missing compute results."
         assert len({result["digest"] for result in results.values()}) == 1
-        payload = {
+        return {
             "overall_success": True, "per_node_compute": results,
             "total_critical_compute_time_seconds": max(
                 result["compute_total_seconds"] for result in results.values()
             ),
         }
-        flame.submit_final_result(json.dumps(payload), output_type="str")
-        flame.send_intermediate_data(ids, {"done": True})
-        flame.analysis_finished()
     else:
         raise ValueError(f"Unsupported role: {flame.get_role()}")
+
+
+def main() -> None:
+    flame = importlib.import_module("flamesdk").FlameCoreSDK()
+    flame.ready_check()
+    payload = run_federated_workload(flame)
+    if flame.get_role() == "aggregator":
+        flame.submit_final_result(json.dumps(payload), output_type="str")
+        flame.send_intermediate_data(flame.get_participant_ids(), {"done": True})
+    else:
+        flame.await_intermediate_data([flame.get_aggregator_id()])
+    flame.analysis_finished()
 
 
 if __name__ == "__main__":

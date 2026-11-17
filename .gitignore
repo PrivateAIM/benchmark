@@ -1,6 +1,6 @@
 raw_output/
-benchmarks/credentials.py
 benchmarks/credentials.json
+benchmarks/credentials.json.bak
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
